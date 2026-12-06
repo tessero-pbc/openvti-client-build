@@ -1,0 +1,253 @@
+name: Android build
+
+# Builds a signed Android App Bundle of the OpenVTI Client from a commit of the
+# app repo's mirror branch, with this repo's identity applied at build time.
+# It uploads nothing to Google Play: the bundle and a side-loadable APK are this
+# run's artifacts. The first bundle goes to Play internal testing by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: >-
+          App commit to build (full sha). Empty builds the current tip of the
+          source branch. Either way it must be on that branch.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-build
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: tessero-pbc/openvti-client
+  SOURCE_BRANCH: feat/agent-connect
+  IDENTITY_CONFIG: identity/android.json
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    environment: android-internal
+    timeout-minutes: 90
+    steps:
+      - name: Check the secrets are set
+        env:
+          MEDIATOR_URL: ${{ secrets.MEDIATOR_URL }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          PLAY_UPLOAD_JKS_BASE64: ${{ secrets.PLAY_UPLOAD_JKS_BASE64 }}
+          PLAY_UPLOAD_JKS_ALIAS: ${{ secrets.PLAY_UPLOAD_JKS_ALIAS }}
+          PLAY_UPLOAD_JKS_PASSWD: ${{ secrets.PLAY_UPLOAD_JKS_PASSWD }}
+        run: |
+          # Without the upload keystore the app's Gradle file falls back to the
+          # debug key, and Play refuses that bundle; so every one is required.
+          missing=()
+          for name in MEDIATOR_URL GOOGLE_SERVICES_JSON_BASE64 PLAY_UPLOAD_JKS_BASE64 PLAY_UPLOAD_JKS_ALIAS PLAY_UPLOAD_JKS_PASSWD; do
+            [ -n "${!name}" ] || missing+=("$name")
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing secrets in the android-internal environment: ${missing[*]}"
+            exit 1
+          fi
+          echo "All required secrets are set."
+
+      - name: Resolve the app commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_COMMIT: ${{ inputs.commit }}
+        run: |
+          tip=$(gh api "repos/${SOURCE_REPO}/branches/${SOURCE_BRANCH}" --jq .commit.sha)
+          commit="${INPUT_COMMIT:-$tip}"
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::commit must be a full 40-character sha, got '${commit}'"; exit 1
+          fi
+          # Only commits on the mirror branch: identical | behind means commit is an ancestor of the tip.
+          status=$(gh api "repos/${SOURCE_REPO}/compare/${commit}...${tip}" --jq .status)
+          case "$status" in
+            identical|ahead) ;;
+            *) echo "::error::${commit} is not on ${SOURCE_REPO} ${SOURCE_BRANCH} (compare: ${status})"; exit 1 ;;
+          esac
+          echo "commit=${commit}" >>"$GITHUB_OUTPUT"
+          {
+            echo "### OpenVTI Client, Android"
+            echo "- App commit: \`${commit}\` on ${SOURCE_REPO} ${SOURCE_BRANCH}"
+            echo "- Build number (versionCode): ${{ github.run_number }}"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Check out this repo
+        uses: actions/checkout@v4
+        with:
+          path: build
+
+      - name: Check out the app
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ steps.source.outputs.commit }}
+          path: src
+          persist-credentials: false
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL /usr/share/swift \
+            /usr/local/lib/android /usr/local/share/boost /usr/local/share/chromium \
+            /usr/local/share/firefox /opt/microsoft /usr/share/vcpkg 2>/dev/null || true
+          df -h /
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: zulu
+          java-version: 17
+
+      - name: Setup Node
+        uses: ./src/.github/workflows/actions/setup-node
+
+      - name: Install dependencies
+        working-directory: src
+        run: yarn install --immutable
+
+      - name: Build the Node-consumed packages
+        working-directory: src
+        run: yarn build:packages
+
+      - name: Apply the OpenVTI Client identity
+        env:
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          echo "${GOOGLE_SERVICES_JSON_BASE64}" | base64 -d >build/identity/google-services.json
+          node src/scripts/app-identity/apply-app-identity.mjs --root src --config "build/${IDENTITY_CONFIG}"
+          app_id=$(jq -r .android.applicationId "build/${IDENTITY_CONFIG}")
+          grep -q "applicationId \"${app_id}\"" src/app/android/app/build.gradle
+          echo "- Application id: \`${app_id}\`" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Create environment settings
+        working-directory: src/app
+        env:
+          MEDIATOR_URL: ${{ secrets.MEDIATOR_URL }}
+          MAILBOX_MEDIATOR_DID: ${{ secrets.MAILBOX_MEDIATOR_DID }}
+          FEEDBACK_EMAIL: ${{ vars.FEEDBACK_EMAIL }}
+          VTI_MEDIATOR_DID: ${{ vars.VTI_MEDIATOR_DID }}
+          VTI_COMMUNITY_DID: ${{ vars.VTI_COMMUNITY_DID }}
+          VTI_PERSONA_BASE_URL: ${{ vars.VTI_PERSONA_BASE_URL }}
+        run: |
+          echo "MEDIATOR_URL=${MEDIATOR_URL}" >.env
+          echo "MAILBOX_MEDIATOR_DID=${MAILBOX_MEDIATOR_DID}" >>.env
+          echo "FEEDBACK_EMAIL=${FEEDBACK_EMAIL}" >>.env
+          # Unset values are left out: the app reads some with ??, which would keep an empty string.
+          for key in VTI_MEDIATOR_DID VTI_COMMUNITY_DID VTI_PERSONA_BASE_URL; do
+            if [ -n "${!key}" ]; then echo "${key}=${!key}" >>.env; fi
+          done
+          # Push stays off until a gateway holds this app's Firebase key; OTA stays
+          # off until this app has its own update line (a Keyring bundle can never
+          # match this build's native fingerprint).
+          if [ -z "${MAILBOX_MEDIATOR_DID}" ]; then
+            echo "- Wallet mailbox: **off** (MAILBOX_MEDIATOR_DID not set)" >>"$GITHUB_STEP_SUMMARY"
+          else
+            echo "- Wallet mailbox: on" >>"$GITHUB_STEP_SUMMARY"
+          fi
+          echo "- Push notifications: **off**" >>"$GITHUB_STEP_SUMMARY"
+          echo "- Over-the-air updates: **off**" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Check over-the-air updates are off
+        working-directory: src
+        run: bash scripts/ota/check-ota-off.sh android
+
+      - name: Create the upload keystore
+        working-directory: src/app/android/app
+        env:
+          PLAY_UPLOAD_JKS_BASE64: ${{ secrets.PLAY_UPLOAD_JKS_BASE64 }}
+          PLAY_UPLOAD_JKS_ALIAS: ${{ secrets.PLAY_UPLOAD_JKS_ALIAS }}
+          PLAY_UPLOAD_JKS_PASSWD: ${{ secrets.PLAY_UPLOAD_JKS_PASSWD }}
+        run: |
+          echo "${PLAY_UPLOAD_JKS_BASE64}" | base64 -d >release.keystore
+          sha256=$(keytool -list -v -keystore release.keystore -alias "${PLAY_UPLOAD_JKS_ALIAS}" \
+            -storepass "${PLAY_UPLOAD_JKS_PASSWD}" | sed -n 's/^[[:space:]]*SHA256: //p')
+          [ -n "$sha256" ] || { echo "::error::could not read the upload key"; exit 1; }
+          echo "- Upload certificate SHA-256: \`${sha256}\`" >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Android SDK
+        working-directory: src/app/android
+        run: |
+          export ANDROID_HOME=$HOME/android-sdk
+          mkdir -p "$ANDROID_HOME/cmdline-tools"
+          wget --quiet -O /tmp/commandlinetools.zip https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip
+          unzip -q /tmp/commandlinetools.zip -d "$ANDROID_HOME/cmdline-tools"
+          mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          rm -f /tmp/commandlinetools.zip
+          export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin
+
+          # Exactly what the app declares, read from its Gradle files.
+          NDK=$(sed -n 's/.*ndkVersion *= *"\([^"]*\)".*/\1/p' build.gradle)
+          SDK=$(sed -n 's/.*compileSdkVersion *= *\([0-9]*\).*/\1/p' build.gradle)
+          BT=$(sed -n 's/.*buildToolsVersion *= *"\([^"]*\)".*/\1/p' build.gradle)
+          CMAKE=$(sed -n '/cmake *{/,/}/s/.*version *"\([^"]*\)".*/\1/p' app/build.gradle)
+          if [ -z "$NDK" ] || [ -z "$SDK" ] || [ -z "$BT" ] || [ -z "$CMAKE" ]; then
+            echo "::error::could not read ndk/compileSdk/buildTools/cmake from the app's Gradle files"; exit 1
+          fi
+          (yes || true) | sdkmanager --licenses >/dev/null
+          sdkmanager "platform-tools" "platforms;android-$SDK" "build-tools;$BT" "ndk;$NDK" "cmake;$CMAKE" >/tmp/sdkmanager.log 2>&1 \
+            || { tail -30 /tmp/sdkmanager.log; exit 1; }
+
+          echo "ANDROID_HOME=$ANDROID_HOME" >>"$GITHUB_ENV"
+          echo "PATH=$PATH:$ANDROID_HOME/platform-tools:$ANDROID_HOME/build-tools/$BT" >>"$GITHUB_ENV"
+          echo "sdk.dir=$ANDROID_HOME" >local.properties
+
+      - name: Build the release bundle and APK
+        working-directory: src/app
+        env:
+          PLAY_STORE_JKS_ALIAS: ${{ secrets.PLAY_UPLOAD_JKS_ALIAS }}
+          PLAY_STORE_JKS_PASSWD: ${{ secrets.PLAY_UPLOAD_JKS_PASSWD }}
+          VERSION_CODE: ${{ github.run_number }}
+          GRADLE_OPTS: "-Xmx2048m -XX:MaxMetaspaceSize=512m"
+        run: |
+          export VERSION_NAME=$(node -p "require('./package.json').version")
+          echo "- Version: ${VERSION_NAME} (${VERSION_CODE})" >>"$GITHUB_STEP_SUMMARY"
+          npx react-native bundle --platform android --dev false --reset-cache --entry-file index.js \
+            --bundle-output android/app/src/main/assets/index.android.bundle
+          bash ../scripts/ci/check-no-rooms-sample.sh android/app/src/main/assets/index.android.bundle "Android store bundle"
+          cd android && ./gradlew bundleRelease assembleRelease --stacktrace
+
+      - name: Check the bundle's id and signature
+        working-directory: src/app/android/app/build/outputs
+        env:
+          PLAY_UPLOAD_JKS_ALIAS: ${{ secrets.PLAY_UPLOAD_JKS_ALIAS }}
+          PLAY_UPLOAD_JKS_PASSWD: ${{ secrets.PLAY_UPLOAD_JKS_PASSWD }}
+        run: |
+          aab=bundle/release/app-release.aab
+          apk=apk/release/app-release.apk
+          app_id=$(jq -r .android.applicationId "$GITHUB_WORKSPACE/build/${IDENTITY_CONFIG}")
+          # The APK's package, read by aapt2 from the build-tools installed above.
+          pkg=$(aapt2 dump packagename "$apk")
+          [ "$pkg" = "$app_id" ] || { echo "::error::APK package is '${pkg}', expected '${app_id}'"; exit 1; }
+          # Both are signed with the upload key, not the debug key.
+          want=$(keytool -list -v -keystore "$GITHUB_WORKSPACE/src/app/android/app/release.keystore" \
+            -alias "${PLAY_UPLOAD_JKS_ALIAS}" -storepass "${PLAY_UPLOAD_JKS_PASSWD}" | sed -n 's/^[[:space:]]*SHA256: //p')
+          got_aab=$(keytool -printcert -jarfile "$aab" | sed -n 's/^[[:space:]]*SHA256: //p' | head -1)
+          got_apk=$(apksigner verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p' | head -1 | tr 'a-f' 'A-F' | sed 's/../&:/g; s/:$//')
+          [ "$got_aab" = "$want" ] || { echo "::error::bundle is signed by '${got_aab}', not the upload key"; exit 1; }
+          [ "$got_apk" = "$want" ] || { echo "::error::APK is signed by '${got_apk}', not the upload key"; exit 1; }
+          echo "Package ${pkg}; bundle and APK signed by the upload key."
+
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: openvti-client-android-${{ github.run_number }}-aab
+          path: src/app/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: openvti-client-android-${{ github.run_number }}-apk
+          path: src/app/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Remove the keystore and Firebase file
+        if: always()
+        run: rm -f src/app/android/app/release.keystore build/identity/google-services.json

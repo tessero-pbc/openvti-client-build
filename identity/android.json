@@ -1,0 +1,7 @@
+{
+  "android": {
+    "applicationId": "network.tessero.openvti.client",
+    "appName": "OpenVTI",
+    "googleServices": "google-services.json"
+  }
+}
