@@ -1,7 +1,7 @@
 {
   "android": {
-    "applicationId": "network.tessero.openvti.client",
-    "appName": "OpenVTI",
+    "applicationId": "network.tessero.openvti.keyring",
+    "appName": "OpenVTI Keyring",
     "googleServices": "google-services.json"
   }
 }

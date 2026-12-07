@@ -1,6 +1,6 @@
 name: Android build
 
-# Builds a signed Android App Bundle of the OpenVTI Client from a commit of the
+# Builds a signed Android App Bundle of OpenVTI Keyring from a commit of the
 # app repo's mirror branch, with this repo's identity applied at build time.
 # It uploads nothing to Google Play: the bundle and a side-loadable APK are this
 # run's artifacts. The first bundle goes to Play internal testing by hand.
@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SOURCE_REPO: tessero-pbc/openvti-client
+  SOURCE_REPO: tessero-pbc/openvti-keyring
   SOURCE_BRANCH: feat/agent-connect
   IDENTITY_CONFIG: identity/android.json
 
@@ -72,7 +72,7 @@ jobs:
           esac
           echo "commit=${commit}" >>"$GITHUB_OUTPUT"
           {
-            echo "### OpenVTI Client, Android"
+            echo "### OpenVTI Keyring, Android"
             echo "- App commit: \`${commit}\` on ${SOURCE_REPO} ${SOURCE_BRANCH}"
             echo "- Build number (versionCode): ${{ github.run_number }}"
           } >>"$GITHUB_STEP_SUMMARY"
@@ -114,7 +114,7 @@ jobs:
         working-directory: src
         run: yarn build:packages
 
-      - name: Apply the OpenVTI Client identity
+      - name: Apply the OpenVTI Keyring identity
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
@@ -235,7 +235,7 @@ jobs:
       - name: Upload the bundle
         uses: actions/upload-artifact@v4
         with:
-          name: openvti-client-android-${{ github.run_number }}-aab
+          name: openvti-keyring-android-${{ github.run_number }}-aab
           path: src/app/android/app/build/outputs/bundle/release/app-release.aab
           retention-days: 30
           if-no-files-found: error
@@ -243,7 +243,7 @@ jobs:
       - name: Upload the APK
         uses: actions/upload-artifact@v4
         with:
-          name: openvti-client-android-${{ github.run_number }}-apk
+          name: openvti-keyring-android-${{ github.run_number }}-apk
           path: src/app/android/app/build/outputs/apk/release/app-release.apk
           retention-days: 14
           if-no-files-found: error

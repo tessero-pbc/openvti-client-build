@@ -1,10 +1,14 @@
-# openvti-client-build
+# openvti-keyring-build
 
-Store builds of the OpenVTI Client app.
+Builds of the OpenVTI Keyring app under the Tessero identity.
 
-The app's code lives in [`tessero-pbc/openvti-client`](https://github.com/tessero-pbc/openvti-client).
+> **Not the store-build home for now.** Store builds run from the store workflow of
+> `OpenVTC/openvti-keyring` (`staging.yaml`, identity from its `APP_IDENTITY_JSON` variable). This repo is
+> kept for later use; its workflow is a standalone Android build that has not been run.
+
+The app's code lives in [`tessero-pbc/openvti-keyring`](https://github.com/tessero-pbc/openvti-keyring).
 Until development moves there, its `feat/agent-connect` branch is a fast-forward-only mirror of the
-branch the app ships from. This repo holds only what makes a build of that code the OpenVTI Client:
+branch the app ships from. This repo holds only what makes a build of that code OpenVTI Keyring:
 
 - `identity/` — the app identity (application id, bundle id, display name, and later icons), applied
   at build time by the app's `scripts/app-identity/apply-app-identity.mjs`. Nothing is committed to
